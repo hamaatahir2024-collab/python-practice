@@ -197,8 +197,6 @@ class Session:
 
     def cookie(self, name):
         try:
-            if HAS_CURL:
-                return self._s.cookies.get(name)
             return self._s.cookies.get(name)
         except Exception:
             return None
@@ -384,13 +382,26 @@ class UI:
             await asyncio.sleep(0.12)
 
     def start(self):
+        """call BEFORE asyncio.run() — only hides cursor + draws once"""
         sys.stdout.write("\033[?25l")
-        self._task = asyncio.create_task(self.loop())
+        self.frame()
 
     def stop(self):
-        if self._task:
-            self._task.cancel()
         sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+    async def run_with(self, coro):
+        """call INSIDE the event loop — starts/stops the render task"""
+        task = asyncio.create_task(self.loop())
+        try:
+            await coro
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            self.stop()
 
 
 # ─────────────────────── login ───────────────────────
@@ -521,6 +532,11 @@ async def run(ui, numbers=None, total=None):
     ui.frame()
 
 
+async def validate_ui(ui):
+    ui.mode = "validating"
+    await POOL.validate(on_tick=ui.frame)
+
+
 # ─────────────────────── menus ───────────────────────
 def ask(msg, default):
     v = input(clr(f"  {msg} [{default}]: ", C.CY)).strip()
@@ -569,9 +585,10 @@ def menu_proxy():
         elif c == "2":
             print(clr(f"  {POOL.load_file()} loaded", C.GR))
         elif c == "3":
-            ui = UI(); ui.mode = "validating"; ui.start()
-            asyncio.run(POOL.validate(on_tick=ui.frame))
-            ui.stop(); ui.frame()
+            ui = UI()
+            ui.start()
+            asyncio.run(ui.run_with(validate_ui(ui)))
+            ui.frame()
             print()
         elif c == "4":
             POOL.enabled = not POOL.enabled
@@ -592,7 +609,7 @@ def menu():
  ██║██║   ██║   ██║     ██║     ██║
  ██║╚██████╔╝   ╚██████╗███████╗██║
  ╚═╝ ╚═════╝     ╚═════╝╚══════╝╚═╝""", C.MG))
-        print(clr("      -- INSTAGRAM IRAQI CHECKER v5 --", C.CY))
+        print(clr("      -- INSTAGRAM IRAQI CHECKER v5.1 --", C.CY))
         print(clr(f"  proxies {POOL.count()} | conc {CFG['conc']}\n", C.D))
         print("  1) start with generated numbers")
         print("  2) load from file")
@@ -630,7 +647,7 @@ def menu():
                 os.system("cls" if os.name == "nt" else "clear")
                 ui.start()
                 try:
-                    asyncio.run(run(ui, numbers=nums, total=total))
+                    asyncio.run(ui.run_with(run(ui, numbers=nums, total=total)))
                 finally:
                     ui.stop()
                 print(clr(f"\n  done: {len(ui.hits)} hits\n", C.GR))
