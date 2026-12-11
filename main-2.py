@@ -8,7 +8,7 @@
  ██║      ██████╔╝  ╚██████╗ ██║  ██║ ███████╗ ╚██████╗ ██║  ██╗
  ╚═╝      ╚═════╝    ╚═════╝ ╚═╝  ╚═╝ ╚══════╝  ╚═════╝ ╚═╝  ╚═╝
 
- FB CHECK v3.2 — سێشن + lsd + سێ ڕێگا (یەکخراو)
+ FB CHECK v3.3 — سێشن + lsd + سێ ڕێگا + Blocked Handler
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-VERSION = "3.2"
+VERSION = "3.3"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
@@ -45,12 +45,12 @@ LOGO = [
 C = {"c": "\033[96m", "m": "\033[95m", "g": "\033[92m",
      "y": "\033[93m", "r": "\033[91m", "d": "\033[90m", "x": "\033[0m"}
 
-STATS = {"checked": 0, "dead": 0, "live": 0, "hit": 0, "error": 0, "_last": 0}
+STATS = {"checked": 0, "dead": 0, "live": 0, "hit": 0, "error": 0, "blocked": 0, "_last": 0}
 LOCK: asyncio.Lock
 POOL: list[dict] = []
 LSD_RE = re.compile(r'"LSD",\[\],\{"token":"([^"]+)"')
 
-# ─────────── کۆدی ١ یەکخراو ───────────
+# ─────────── پارسکردن ───────────
 NOTFOUND = ("couldn't find", "no results", "didn't match", "no accounts",
             "we couldn't find your account")
 JUNK = {"connection_quality", "viewport", "description", "referrer",
@@ -78,7 +78,24 @@ def parse_fb(t: str):
     return "UNKNOWN", ""
 
 
-# ─────────── بەشەکانی تر وەک خۆی ───────────
+def parse_fb_ajax(body: str):
+    comp = body.replace(" ", "")
+    # ئەگەر فەیسبووک ڕەتیکردەوە (Bot Block)
+    if '"error":1357005' in comp or "Your Request Couldn't be Processed" in body:
+        return "BLOCKED", ""
+    
+    if '"status":"OK"' in comp:
+        try:
+            name = json.loads(body).get("name") or ""
+        except Exception:
+            name = ""
+        return "FOUND", name
+    if '"error"' in comp:
+        return "NOTFOUND", ""
+    return "UNKNOWN", ""
+
+
+# ─────────── بەشەکانی تر ───────────
 def banner(cfg, total):
     pal = [C["c"], C["c"], C["c"], C["m"], C["m"], C["c"]]
     print()
@@ -141,11 +158,15 @@ async def warm(entry: dict, cfg) -> bool:
     return False
 
 
-# ─────────── کۆدی ٢ یەکخراو ───────────
+# ─────────── فەیسبووک ───────────
 async def fb_ajax(email, cfg):
     e = pick()
     if not e["lsd"]:
-        return "UNKNOWN", ""
+        # ئەگەر lsd نەبوو، هەوڵ بدە بە خێرایی warm بکەین
+        await warm(e, cfg)
+        if not e["lsd"]:
+            return "UNKNOWN", ""
+            
     hdr = {"X-Requested-With": "XMLHttpRequest", "Accept": "*/*",
            "Origin": "https://www.facebook.com",
            "Content-Type": "application/x-www-form-urlencoded",
@@ -158,15 +179,14 @@ async def fb_ajax(email, cfg):
             "?ctx=recover&__a=1&__req=1", data=data, headers=hdr)
         dbg(cfg, "fb1", r)
         body = r.text.replace("for (;;);", "")
-        comp = body.replace(" ", "")
-        if '"status":"OK"' in comp:
-            try:
-                name = json.loads(body).get("name") or ""
-            except Exception:
-                name = ""
-            return "FOUND", name
-        if '"error"' in comp:
-            return "NOTFOUND", ""
+        st, name = parse_fb_ajax(body)
+        
+        # ئەگەر بلۆک کرا، lsdـەکە کۆنە، بیگۆڕە
+        if st == "BLOCKED":
+            e["lsd"] = None
+            return "BLOCKED", ""
+            
+        return st, name
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
         if cfg.debug:
             sys.stdout.write(f"\r{C['d']}[dbg fb1 EXC] {exc!r}{C['x']}\n")
@@ -185,6 +205,8 @@ async def fb_html(email, cfg):
             data=data, headers=hdr)
         dbg(cfg, "fb2", r)
         if r.status_code == 200:
+            if "1357005" in r.text:
+                return "BLOCKED", ""
             return parse_fb(r.text)
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
         if cfg.debug:
@@ -202,6 +224,8 @@ async def fb_mbasic(email, cfg):
             data={"email": email, "search_type": "email"}, headers=hdr)
         dbg(cfg, "fb3", r)
         if r.status_code == 200:
+            if "1357005" in r.text:
+                return "BLOCKED", ""
             return parse_fb(r.text)
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
         if cfg.debug:
@@ -217,6 +241,7 @@ async def fb_check(email, cfg):
     return "UNKNOWN", ""
 
 
+# ─────────── یاهوو ───────────
 def parse_yahoo(t):
     if "IDENTIFIER_EXISTS" in t or "IDENTIFIER_TAKEN" in t:
         return "EXISTS"
@@ -250,6 +275,7 @@ async def yahoo_check(email, cfg):
     return "UNKNOWN"
 
 
+# ─────────── سەرەکی ───────────
 async def handle(raw, cfg, out, sem):
     raw = raw.strip()
     if not raw or raw.startswith("#") or "@" not in raw:
@@ -286,6 +312,10 @@ async def handle(raw, cfg, out, sem):
                 STATS["live"] += 1
                 out["live"].write(line + "\n")
                 sys.stdout.write(f"\r{C['c']}[LIVE]{C['x']} {line}\n")
+            elif st == "BLOCKED":
+                STATS["blocked"] += 1
+                out["blocked"].write(line + "\n")
+                sys.stdout.write(f"\r{C['r']}[BLOCKED]{C['x']} {line}\n")
             else:
                 STATS["error"] += 1
                 out["unknown"].write(line + "\n")
@@ -306,6 +336,7 @@ async def progress(stop):
             f"  hit {C['g']}{STATS['hit']}{C['x']}"
             f"  live {C['c']}{STATS['live']}{C['x']}"
             f"  dead {C['d']}{STATS['dead']}{C['x']}"
+            f"  blk {C['r']}{STATS['blocked']}{C['x']}"
             f"  ??? {C['y']}{STATS['error']}{C['x']}   ")
         sys.stdout.flush()
 
@@ -333,7 +364,7 @@ async def run(args):
     sys.stdout.write(f"{C['d']}[*] sessions ready: {sum(oks)}/{len(POOL)}{C['x']}\n\n")
 
     out = {k: open(os.path.join(args.outdir, f"{k}.txt"), "a", encoding="utf-8")
-           for k in ("hit", "live", "dead", "unknown")}
+           for k in ("hit", "live", "dead", "unknown", "blocked")}
 
     sem = asyncio.Semaphore(args.concurrency)
     stop = asyncio.Event()
@@ -353,7 +384,8 @@ async def run(args):
     print(f"\n\n  {C['d']}──────────────────────────────────────────────{C['x']}")
     print(f"  {STATS['checked']} لە {el:.1f}s ({STATS['checked'] / max(el, .001):.0f}/s)")
     print(f"  {C['g']}HIT {STATS['hit']}{C['x']} · {C['c']}LIVE {STATS['live']}{C['x']}"
-          f" · DEAD {STATS['dead']} · {C['y']}??? {STATS['error']}{C['x']}\n")
+          f" · DEAD {STATS['dead']} · {C['r']}BLOCKED {STATS['blocked']}{C['x']}"
+          f" · {C['y']}??? {STATS['error']}{C['x']}\n")
 
 
 def main():
