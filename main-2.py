@@ -8,7 +8,7 @@
  ██║      ██████╔╝  ╚██████╗ ██║  ██║ ███████╗ ╚██████╗ ██║  ██╗
  ╚═╝      ╚═════╝    ╚═════╝ ╚═╝  ╚═╝ ╚══════╝  ╚═════╝ ╚═╝  ╚═╝
 
- FB CHECK v3.1 — سێشن + lsd + سێ ڕێگا
+ FB CHECK v3.2 — سێشن + lsd + سێ ڕێگا (یەکخراو)
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-VERSION = "3.1"
+VERSION = "3.2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
@@ -50,7 +50,35 @@ LOCK: asyncio.Lock
 POOL: list[dict] = []
 LSD_RE = re.compile(r'"LSD",\[\],\{"token":"([^"]+)"')
 
+# ─────────── کۆدی ١ یەکخراو ───────────
+NOTFOUND = ("couldn't find", "no results", "didn't match", "no accounts",
+            "we couldn't find your account")
+JUNK = {"connection_quality", "viewport", "description", "referrer",
+        "theme-color", "format-detection", "apple-mobile-web-app-capable"}
 
+
+def extract_name(t: str) -> str:
+    for m in re.finditer(r'"name":"([^"]{1,60})"', t):
+        v = m.group(1)
+        if v.lower() in JUNK or v.startswith(("twitter:", "og:")):
+            continue
+        return v
+    return ""
+
+
+def parse_fb(t: str):
+    low = t.lower()
+    if any(m in low for m in NOTFOUND):
+        return "NOTFOUND", ""
+    if '"account_id"' in t or 'name="account_id"' in t:
+        return "FOUND", extract_name(t)
+    nm = extract_name(t)
+    if nm:
+        return "FOUND", nm
+    return "UNKNOWN", ""
+
+
+# ─────────── بەشەکانی تر وەک خۆی ───────────
 def banner(cfg, total):
     pal = [C["c"], C["c"], C["c"], C["m"], C["m"], C["c"]]
     print()
@@ -97,7 +125,6 @@ def make_client(proxy, cfg):
 
 
 async def warm(entry: dict, cfg) -> bool:
-    """کوکی + lsd بۆ یەک کلاینت"""
     c = entry["c"]
     for _ in range(2):
         try:
@@ -114,20 +141,21 @@ async def warm(entry: dict, cfg) -> bool:
     return False
 
 
+# ─────────── کۆدی ٢ یەکخراو ───────────
 async def fb_ajax(email, cfg):
     e = pick()
     if not e["lsd"]:
         return "UNKNOWN", ""
-    hdr = {"X-Requested-With": "XMLHttpRequest",
+    hdr = {"X-Requested-With": "XMLHttpRequest", "Accept": "*/*",
            "Origin": "https://www.facebook.com",
            "Content-Type": "application/x-www-form-urlencoded",
            "Referer": "https://www.facebook.com/login/identify/?ctx=recover"}
-    data = {"email": email, "did": str(random.randint(10**18, 10**19)),
+    data = {"email": email, "did": str(random.randint(10**18, 10**19 - 1)),
             "lsd": e["lsd"], "ctx": "recover", "search_type": "email"}
     try:
         r = await e["c"].post(
-            "https://www.facebook.com/ajax/login/help/identify.php?ctx=recover",
-            data=data, headers=hdr)
+            "https://www.facebook.com/ajax/login/help/identify.php"
+            "?ctx=recover&__a=1&__req=1", data=data, headers=hdr)
         dbg(cfg, "fb1", r)
         body = r.text.replace("for (;;);", "")
         comp = body.replace(" ", "")
@@ -147,21 +175,17 @@ async def fb_ajax(email, cfg):
 
 async def fb_html(email, cfg):
     e = pick()
-    url = (f"https://www.facebook.com/login/identify/"
-           f"?ctx=recover&email={quote(email)}&search_type=email")
+    hdr = {"Origin": "https://www.facebook.com",
+           "Content-Type": "application/x-www-form-urlencoded",
+           "Referer": "https://www.facebook.com/login/identify/?ctx=recover"}
+    data = {"email": email, "search_type": "email", "_fb_noscript": "1"}
     try:
-        r = await e["c"].get(url, headers={"Referer": "https://www.facebook.com/"})
+        r = await e["c"].post(
+            "https://www.facebook.com/login/identify/?ctx=recover&ars=facebook_login",
+            data=data, headers=hdr)
         dbg(cfg, "fb2", r)
-        t = r.text
-        low = t.lower()
-        if "couldn't find" in low or "no results" in low or "didn't match" in low:
-            return "NOTFOUND", ""
-        if '"name":"' in t:
-            try:
-                name = t.split('"name":"', 1)[1].split('"', 1)[0]
-            except Exception:
-                name = ""
-            return "FOUND", name
+        if r.status_code == 200:
+            return parse_fb(r.text)
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
         if cfg.debug:
             sys.stdout.write(f"\r{C['d']}[dbg fb2 EXC] {exc!r}{C['x']}\n")
@@ -170,19 +194,15 @@ async def fb_html(email, cfg):
 
 async def fb_mbasic(email, cfg):
     e = pick()
-    url = (f"https://mbasic.facebook.com/login/identify/"
-           f"?ctx=recover&email={quote(email)}&search_type=email")
+    hdr = {"Origin": "https://mbasic.facebook.com",
+           "Content-Type": "application/x-www-form-urlencoded"}
     try:
-        r = await e["c"].get(url)
+        r = await e["c"].post(
+            "https://mbasic.facebook.com/login/identify/?ctx=recover",
+            data={"email": email, "search_type": "email"}, headers=hdr)
         dbg(cfg, "fb3", r)
-        t = r.text
-        low = t.lower()
-        if "couldn't find" in low or "no results" in low or "didn't match" in low:
-            return "NOTFOUND", ""
-        if 'name="email"' in low and ("is this you" in low or "continue" in low):
-            return "FOUND", ""
-        if "login" in low and "@" in t:
-            return "FOUND", ""
+        if r.status_code == 200:
+            return parse_fb(r.text)
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
         if cfg.debug:
             sys.stdout.write(f"\r{C['d']}[dbg fb3 EXC] {exc!r}{C['x']}\n")
