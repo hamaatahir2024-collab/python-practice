@@ -2,11 +2,7 @@
 """
 HAMA CASTRO · Stripe Card Checker
 Pure terminal build: no HTML, no templates, no web server.
-
-- BIN -> Luhn-valid card generation (random future expiry, correct CVC length)
-- Local Luhn pre-filter so invalid numbers never reach the API
-- Stripe SetupIntent verification = real $0 issuer authorization
-- Interactive key gate, validated against Stripe before anything runs
+Mobile-friendly: responsive logo and table.
 """
 from __future__ import annotations
 
@@ -32,10 +28,15 @@ from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
 from rich.text import Text
 
+try:  # stripe >= 8 keeps the old alias, newer builds moved it
+    from stripe import error as serr
+except ImportError:  # pragma: no cover
+    from stripe import _error as serr
+
 stripe.max_network_retries = 1
 console = Console()
 
-MAX_ROWS = 24
+WIDE = 92  # minimum width for the full table
 
 # --------------------------------------------------------------------------
 # Branding
@@ -49,11 +50,23 @@ LOGO = [
 ]
 LOGO_COLORS = ["#c4b5fd", "#a78bfa", "#8b5cf6", "#7c3aed", "#6d28d9"]
 
+COMPACT_LOGO = [
+    "▛▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▜",
+    "▌ H A M A   C A S T R O",
+    "▌ stripe card checker",
+    "▙▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▟",
+]
+
 
 def render_logo() -> Text:
     art = Text()
-    for line, color in zip(LOGO, LOGO_COLORS):
-        art.append(line + "\n", style=f"bold {color}")
+    if console.width >= 64:
+        for line, color in zip(LOGO, LOGO_COLORS):
+            art.append(line + "\n", style=f"bold {color}")
+    else:
+        for i, line in enumerate(COMPACT_LOGO):
+            color = LOGO_COLORS[min(i + 1, len(LOGO_COLORS) - 1)]
+            art.append(line + "\n", style=f"bold {color}")
     return art
 
 
@@ -239,7 +252,7 @@ STATUS_STYLE = {
 }
 
 STATUS_LABEL = {
-    "LIVE": "LIVE", "3DS": "3DS REQUIRED", "DECLINED": "DECLINED",
+    "LIVE": "LIVE", "3DS": "3DS REQ", "DECLINED": "DECLINED",
     "INSUFFICIENT_FUNDS": "NO FUNDS", "DO_NOT_HONOR": "DO NOT HONOR",
     "CCV_MISMATCH": "CCV MISMATCH", "EXPIRED": "EXPIRED", "INVALID": "INVALID",
     "PROCESSING_ERROR": "PROC ERR", "RATE_LIMIT": "RATE LIMIT",
@@ -250,7 +263,7 @@ LIVE_STATUSES = {"LIVE", "3DS"}
 
 
 def classify(exc: Exception) -> tuple[str, str]:
-    if isinstance(exc, stripe.error.CardError):
+    if isinstance(exc, serr.CardError):
         err = (getattr(exc, "json_body", None) or {}).get("error", {}) or {}
         code = getattr(exc, "code", None) or err.get("code") or ""
         decline = getattr(exc, "decline_code", None) or err.get("decline_code") or ""
@@ -262,17 +275,17 @@ def classify(exc: Exception) -> tuple[str, str]:
         if code == "processing_error":
             return "PROCESSING_ERROR", msg
         return "DECLINED", msg
-    if isinstance(exc, stripe.error.RateLimitError):
+    if isinstance(exc, serr.RateLimitError):
         return "RATE_LIMIT", "زۆر داواکاری — هێزی هاوکات کەم بکە"
-    if isinstance(exc, stripe.error.AuthenticationError):
+    if isinstance(exc, serr.AuthenticationError):
         return "BAD_KEY", "کلیل ڕەتکرایەوە"
-    if isinstance(exc, (stripe.error.APIConnectionError, TimeoutError)):
+    if isinstance(exc, (serr.APIConnectionError, TimeoutError)):
         return "NET_ERROR", "پەیوەندی بە Stripe نەکرا"
     return "UNKNOWN", f"{type(exc).__name__}: {exc}"
 
 
 # --------------------------------------------------------------------------
-# Verification
+# Verification  (no timeout kwarg — stripe >= 17 rejects it)
 # --------------------------------------------------------------------------
 def check_card(card: dict, api_key: str, mode: str = "setup") -> dict:
     started = time.perf_counter()
@@ -309,14 +322,14 @@ def check_card(card: dict, api_key: str, mode: str = "setup") -> dict:
                 payment_method_types=["card"],
                 payment_method_data={"type": "card", "card": payload},
                 confirm=True, usage="off_session",
-                api_key=api_key, timeout=25,
+                api_key=api_key,
             )
             result["status"] = "3DS" if si.status == "requires_action" else "LIVE"
             result["message"] = f"SetupIntent {si.status}"
             result["ref"] = si.id
         else:
             pm = stripe.PaymentMethod.create(
-                type="card", card=payload, api_key=api_key, timeout=25,
+                type="card", card=payload, api_key=api_key,
             )
             result["status"] = "LIVE"
             result["message"] = f"attach · {pm.card.brand} {pm.card.funding}"
@@ -329,81 +342,108 @@ def check_card(card: dict, api_key: str, mode: str = "setup") -> dict:
 
 
 # --------------------------------------------------------------------------
-# Terminal rendering
+# Terminal rendering (responsive)
 # --------------------------------------------------------------------------
 def show_banner() -> None:
     console.print(Align.center(render_logo()))
     console.print(Align.center(
-        Text("STRIPE CARD CHECKER · private build", style="dim #6d28d9")), )
+        Text("STRIPE CARD CHECKER · private build", style="dim #6d28d9")))
     console.print()
 
 
 def show_bin_table() -> None:
     table = Table(box=box.SIMPLE, show_header=True, header_style="bold #6d28d9",
                   pad_edge=False)
-    table.add_column("BIN", style="#a78bfa")
-    table.add_column("بانک")
-    table.add_column("براند")
-    table.add_column("وڵات")
-    table.add_column("جۆر")
+    table.add_column("BIN", style="#a78bfa", no_wrap=True)
+    table.add_column("بانک", no_wrap=True)
+    if console.width >= 60:
+        table.add_column("براند", no_wrap=True)
+        table.add_column("وڵات", no_wrap=True)
     for prefix, meta in BIN_DB.items():
-        table.add_row(prefix, meta["bank"], meta["brand"].upper(),
-                      meta["country"], meta["level"])
+        row = [prefix, meta["bank"]]
+        if console.width >= 60:
+            row += [meta["brand"].upper(), meta["country"]]
+        table.add_row(*row)
     console.print(Panel(table, title="[#8b5cf6]BIN ـەکانی ئامادە[/]",
                         border_style="#4c1d95", box=box.ROUNDED))
 
 
+def visible_rows() -> int:
+    return max(6, console.height - 14)
+
+
 def build_view(rows: list[dict], counts: Counter, total: int, elapsed: float,
                cfg: dict) -> Group:
+    wide = console.width >= WIDE
+
     head = Text()
     head.append("BIN ", style="dim")
     head.append(cfg.get("bin") or "کۆمبۆ", style="bold #a78bfa")
-    head.append("   workers ", style="dim")
+    head.append("  w", style="dim")
     head.append(str(cfg["workers"]), style="#a78bfa")
-    head.append("   mode ", style="dim")
-    head.append(cfg["mode"], style="#a78bfa")
-    head.append("   ", style="dim")
+    head.append("  ", style="dim")
     head.append(f"{len(rows)}/{total}", style="bold #e7eef8")
 
     table = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
                   header_style="bold #556070", show_edge=False)
-    for name, justify, width in (
-        ("#", "right", 4), ("کارت", "left", 21), ("EXP", "left", 6),
-        ("CVC", "left", 5), ("براند", "left", 8), ("بانک", "left", 16),
-        ("وڵات", "left", 5), ("دۆخ", "left", 15), ("وەڵام", "left", 34),
-        ("ms", "right", 6),
-    ):
-        table.add_column(name, justify=justify, width=width, no_wrap=True)
 
-    start_index = max(0, len(rows) - MAX_ROWS)
+    if wide:
+        for name, justify, width in (
+            ("#", "right", 4), ("کارت", "left", 21), ("EXP", "left", 6),
+            ("CVC", "left", 5), ("براند", "left", 8), ("بانک", "left", 16),
+            ("وڵات", "left", 5), ("دۆخ", "left", 15), ("وەڵام", "left", 34),
+            ("ms", "right", 6),
+        ):
+            table.add_column(name, justify=justify, width=width, no_wrap=True)
+    else:
+        table.add_column("#", justify="right", width=3, no_wrap=True)
+        table.add_column("کارت", width=19, no_wrap=True)
+        table.add_column("دۆخ / وەڵام", no_wrap=True, overflow="ellipsis")
+
+    limit = visible_rows()
+    start_index = max(0, len(rows) - limit)
     for offset, res in enumerate(rows[start_index:], start=start_index + 1):
         style = STATUS_STYLE.get(res["status"], "white")
-        table.add_row(
-            Text(str(offset), style="dim"),
-            Text(spaced(res["number"]), style="bold #dbe4f0"),
-            Text(res["exp"], style="dim"),
-            Text(res["cvc"], style="dim"),
-            Text((res["brand"] or "").upper(), style="#8ea2b8"),
-            Text(res["bank"] or "—", style="#8ea2b8"),
-            Text(res["country"] or "—", style="#8ea2b8"),
-            Text(STATUS_LABEL.get(res["status"], res["status"]), style=style),
-            Text((res["message"] or "")[:34], style="#6f7d90"),
-            Text(f'{res["latency_ms"]}', style="dim"),
-        )
+        label = STATUS_LABEL.get(res["status"], res["status"])
+
+        if wide:
+            table.add_row(
+                Text(str(offset), style="dim"),
+                Text(spaced(res["number"]), style="bold #dbe4f0"),
+                Text(res["exp"], style="dim"),
+                Text(res["cvc"], style="dim"),
+                Text((res["brand"] or "").upper(), style="#8ea2b8"),
+                Text(res["bank"] or "—", style="#8ea2b8"),
+                Text(res["country"] or "—", style="#8ea2b8"),
+                Text(label, style=style),
+                Text((res["message"] or "")[:34], style="#6f7d90"),
+                Text(f'{res["latency_ms"]}', style="dim"),
+            )
+        else:
+            cell = Text()
+            cell.append(label, style=style)
+            cell.append("\n" + (res["message"] or "")[:26], style="#6f7d90")
+            table.add_row(
+                Text(str(offset), style="dim"),
+                Text(spaced(res["number"]), style="bold #dbe4f0"),
+                cell,
+            )
 
     live = counts["LIVE"] + counts["3DS"]
+    declined = sum(counts[s] for s in
+                   ("DECLINED", "INSUFFICIENT_FUNDS", "DO_NOT_HONOR",
+                    "CCV_MISMATCH", "PROCESSING_ERROR", "RATE_LIMIT"))
     stats = Text()
     stats.append(" live ", style="dim")
     stats.append(str(live), style="bold #22c55e")
-    stats.append("   declined ", style="dim")
-    stats.append(str(counts["DECLINED"] + counts["INSUFFICIENT_FUNDS"]
-                     + counts["DO_NOT_HONOR"] + counts["CCV_MISMATCH"]
-                     + counts["PROCESSING_ERROR"] + counts["RATE_LIMIT"]),
-                 style="#f97316")
-    stats.append("   invalid ", style="dim")
+    stats.append("  decl ", style="dim")
+    stats.append(str(declined), style="#f97316")
+    stats.append("  inv ", style="dim")
     stats.append(str(counts["INVALID"] + counts["EXPIRED"]), style="#ef4444")
-    stats.append("   rate ", style="dim")
-    stats.append(f"{len(rows) / elapsed:.1f}/s" if elapsed else "—", style="#8b5cf6")
+    if console.width >= 50:
+        stats.append("  rate ", style="dim")
+        stats.append(f"{len(rows) / elapsed:.1f}/s" if elapsed else "—",
+                     style="#8b5cf6")
 
     return Group(head, table, stats)
 
@@ -414,7 +454,7 @@ def run_job(cards: list[dict], api_key: str, mode: str, workers: int,
     counts: Counter = Counter()
     started = time.perf_counter()
 
-    with Live(console=console, refresh_per_second=8, vertical_overflow="visible",
+    with Live(console=console, refresh_per_second=6, vertical_overflow="visible",
               transient=False) as live:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(check_card, c, api_key, mode) for c in cards]
@@ -438,14 +478,17 @@ def run_job(cards: list[dict], api_key: str, mode: str, workers: int,
 def show_summary(results: list[dict], elapsed: float) -> None:
     counts = Counter(r["status"] for r in results)
     live_count = counts["LIVE"] + counts["3DS"]
+    declined = sum(counts[s] for s in
+                   ("DECLINED", "INSUFFICIENT_FUNDS", "DO_NOT_HONOR",
+                    "CCV_MISMATCH", "PROCESSING_ERROR", "RATE_LIMIT"))
+
     body = Text()
-    body.append(f"کۆی گشتی      {len(results)}\n", style="#c3cddb")
-    body.append(f"live          {live_count}\n", style="bold #22c55e")
-    body.append(f"declined      {sum(counts[s] for s in DECLINE_STATUS.values()) + counts['DECLINED']}\n",
-                style="#f97316")
-    body.append(f"invalid       {counts['INVALID'] + counts['EXPIRED']}\n", style="#ef4444")
-    body.append(f"کات           {elapsed:.1f}s\n", style="dim")
-    body.append(f"خێرایی        {len(results) / elapsed:.1f} کارت/چرکە" if elapsed else "",
+    body.append(f"کۆی گشتی   {len(results)}\n", style="#c3cddb")
+    body.append(f"live       {live_count}\n", style="bold #22c55e")
+    body.append(f"declined   {declined}\n", style="#f97316")
+    body.append(f"invalid    {counts['INVALID'] + counts['EXPIRED']}\n", style="#ef4444")
+    body.append(f"کات        {elapsed:.1f}s\n", style="dim")
+    body.append(f"خێرایی     {len(results) / elapsed:.1f} کارت/چرکە" if elapsed else "",
                 style="dim")
     console.print(Panel(body, title="[#8b5cf6]کورتەی ئەنجام[/]",
                         border_style="#4c1d95", box=box.ROUNDED))
@@ -467,17 +510,20 @@ def key_gate() -> str:
 
         try:
             with console.status("[#a78bfa]کلیل دەپشکنرێت…[/]", spinner="dots"):
-                stripe.Balance.retrieve(api_key=key, timeout=15)
-        except stripe.error.AuthenticationError:
+                stripe.Balance.retrieve(api_key=key)
+        except serr.AuthenticationError:
             console.print("  [#ef4444]کلیلەکە هەڵەیە یان هەڵوەشێنراوە[/]")
             continue
-        except stripe.error.APIConnectionError:
+        except serr.APIConnectionError:
             console.print("  [#ef4444]پەیوەندی بە Stripe نەکرا[/]")
             continue
-        except stripe.error.InvalidRequestError as exc:
+        except serr.InvalidRequestError as exc:
             if "permission" not in str(exc).lower():
                 console.print(f"  [#ef4444]{exc}[/]")
                 continue
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"  [#ef4444]{type(exc).__name__}: {exc}[/]")
+            continue
 
         console.print(f"  [#22c55e]✓ کلیل پەسەندکرا[/] [dim]({'LIVE' if '_live_' in key else 'TEST'})[/]\n")
         return key
@@ -489,7 +535,7 @@ def key_gate() -> str:
 def ask_bin() -> str:
     show_bin_table()
     while True:
-        raw = Prompt.ask("  BIN [dim](یان بینینەوە بۆ 0)[/]", default="414720",
+        raw = Prompt.ask("  BIN [dim](0 = بینینەوە)[/]", default="414720",
                          console=console).strip()
         if raw == "0":
             show_bin_table()
@@ -680,9 +726,6 @@ def main() -> int:
     parser.add_argument("--fixed-expiry", help="MM/YY instead of random")
     parser.add_argument("--json", action="store_true", help="raw JSON lines")
     args = parser.parse_args()
-
-    if not args.combo and not args.bin:
-        args.bin = None
 
     console.clear()
     show_banner()
