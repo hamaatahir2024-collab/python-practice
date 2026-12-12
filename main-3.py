@@ -6,17 +6,23 @@ VOLA — Flash USDT deployer  ·  TRON Nile Testnet
 
 import os
 import sys
+import json
+import stat
 import time
+import shutil
 import getpass
+import platform
+import subprocess
+import urllib.request
+from pathlib import Path
 from decimal import Decimal, InvalidOperation
 
 try:
-    import solcx
     from tronpy import Tron
     from tronpy.keys import PrivateKey, is_base58check_address, to_base58check_address
     from tronpy.providers import HTTPProvider
 except ImportError as e:
-    print("\n  پێویستە ئەم پاکێجانە دابمەزرێنیت:  pip install -r requirements.txt")
+    print("\n  پێویستە:  pip install -r requirements.txt")
     print(f"  ({e})\n")
     sys.exit(1)
 
@@ -40,8 +46,11 @@ LOGO = r"""
 
 HOST = "https://nile.trongrid.io"
 DECIMALS = 6
-FEE_DEPLOY = 1_500_000_000   # 1500 TRX
-FEE_MINT = 300_000_000       # 300 TRX
+FEE_DEPLOY = 1_500_000_000
+FEE_MINT = 300_000_000
+
+SOLC_VERSION = "0.8.17"
+SOLC_CACHE = Path.home() / ".vola"
 
 CONTRACT_SOURCE = r"""
 // SPDX-License-Identifier: MIT
@@ -143,32 +152,98 @@ contract FlashUSDT is ITRC20, ITRC20Metadata {
 """
 
 
-# ─────────────────────────── یارمەتیدەر ───────────────────────────
+# ─────────────────────────── چاپ ───────────────────────────
 def banner():
     print(f"{C['c']}{LOGO}{C['x']}")
     print(f"{C['m']}      ▸ Flash USDT Generator  ·  Nile Testnet{C['x']}")
     print(f"{C['d']}      ─────────────────────────────────────────{C['x']}\n")
 
 
-def line(msg):
-    print(f"{C['d']}  │{C['x']} {msg}")
+def line(m): print(f"{C['d']}  │{C['x']} {m}")
+def ok(m):   print(f"{C['g']}  ✓{C['x']} {m}")
+def warn(m): print(f"{C['y']}  !{C['x']} {m}")
+def err(m):  print(f"{C['r']}  ✗{C['x']} {m}")
 
 
-def ok(msg):
-    print(f"{C['g']}  ✓{C['x']} {msg}")
+# ─────────────────────────── کۆمپایلەر ───────────────────────────
+def platform_key() -> str:
+    sysname = platform.system().lower()
+    mach = platform.machine().lower()
+    if sysname == "windows":
+        return "windows-amd64"
+    if sysname == "darwin":
+        return "macos-aarch64" if mach in ("arm64", "aarch64") else "macos-amd64"
+    if sysname == "linux":
+        return "linux-aarch64" if mach in ("arm64", "aarch64") else "linux-amd64"
+    raise RuntimeError(f"سیستمی پشتگیری نەکراو: {sysname}")
 
 
-def warn(msg):
-    print(f"{C['y']}  !{C['x']} {msg}")
+def ensure_solc() -> str:
+    """سولک لە PATH، ئەگەناکۆ دابەزاندنی فایلی فەرمی و کاشکردنی."""
+    found = shutil.which("solc")
+    if found:
+        try:
+            v = subprocess.run([found, "--version"], capture_output=True, text=True).stdout
+            if SOLC_VERSION in v:
+                ok(f"solc {SOLC_VERSION} لە سیستم بەکارهێنرا")
+                return found
+        except Exception:
+            pass
+
+    exe = SOLC_CACHE / ("solc-" + SOLC_VERSION + ".exe" if os.name == "nt" else "solc-" + SOLC_VERSION)
+    if exe.exists() and exe.stat().st_size > 1_000_000:
+        return str(exe)
+
+    SOLC_CACHE.mkdir(parents=True, exist_ok=True)
+    plat = platform_key()
+    line(f"دابەزاندنی solc {SOLC_VERSION} ({plat}) ...")
+
+    with urllib.request.urlopen(f"https://binaries.soliditylang.org/{plat}/list.json", timeout=60) as r:
+        listing = json.load(r)
+    entry = listing.get("releases", {}).get(SOLC_VERSION)
+    if not entry:
+        raise RuntimeError(f"solc {SOLC_VERSION} بۆ {plat} بەردەست نییە")
+
+    url = f"https://binaries.soliditylang.org/{plat}/{entry}"
+    tmp = exe.parent / (exe.name + ".part")
+    with urllib.request.urlopen(url, timeout=180) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    tmp.replace(exe)
+    if os.name != "nt":
+        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    ok("solc دابەزرا و کاش کرا")
+    return str(exe)
 
 
-def err(msg):
-    print(f"{C['r']}  ✗{C['x']} {msg}")
+def compile_contract():
+    exe = ensure_solc()
+    payload = json.dumps({
+        "language": "Solidity",
+        "sources": {"FlashUSDT.sol": {"content": CONTRACT_SOURCE}},
+        "settings": {
+            "optimizer": {"enabled": True, "runs": 200},
+            "evmVersion": "istanbul",
+            "outputSelection": {"*": {"*": ["abi", "evm.bytecode.object"]}},
+        },
+    })
+    proc = subprocess.run([exe, "--standard-json"], input=payload,
+                          capture_output=True, text=True, encoding="utf-8")
+    if not proc.stdout.strip():
+        raise RuntimeError(proc.stderr.strip()[:600] or "solc هیچ دەرچوونێکی نەدا")
+    out = json.loads(proc.stdout)
+
+    errs = [e for e in out.get("errors", []) if e.get("severity") == "error"]
+    if errs:
+        raise RuntimeError(errs[0].get("formattedMessage", "هەڵەی کۆمپایل").strip())
+
+    c = out["contracts"]["FlashUSDT.sol"]["FlashUSDT"]
+    return c["abi"], c["evm"]["bytecode"]["object"]
 
 
+# ─────────────────────────── داخڵکردن ───────────────────────────
 def ask_private_key() -> str:
     while True:
-        raw = getpass.getpass(f"{C['c']}  ▸ کلیلێ تایبەت (نیشان نابێت): {C['x']}").strip()
+        raw = getpass.getpass(f"{C['c']}  ▸ کلیلێ تایبەت (نەبینراو): {C['x']}").strip()
         raw = raw[2:] if raw.lower().startswith("0x") else raw
         if len(raw) == 64:
             try:
@@ -176,7 +251,7 @@ def ask_private_key() -> str:
                 return raw
             except ValueError:
                 pass
-        err("کلیل دەبێت ٦٤ پیتێ هێکس بێت. دووبارە هەوڵ بدە.")
+        err("کلیل دەبێت ٦٤ پیتێ هێکس بێت.")
 
 
 def ask_address() -> str:
@@ -189,7 +264,7 @@ def ask_address() -> str:
 
 def ask_amount() -> Decimal:
     while True:
-        s = input(f"{C['c']}  ▸ بڕی USDT (بۆ نموونە 1000000): {C['x']}").strip().replace(",", "")
+        s = input(f"{C['c']}  ▸ بڕی USDT: {C['x']}").strip().replace(",", "")
         try:
             d = Decimal(s)
             if d > 0:
@@ -203,6 +278,7 @@ def confirm(q: str) -> bool:
     return input(f"{C['y']}  ? {q} [y/N]: {C['x']}").strip().lower() in ("y", "yes", "بەڵێ")
 
 
+# ─────────────────────────── زنجیرە ───────────────────────────
 def wait_receipt(client, txid: str, timeout: int = 180):
     start = time.time()
     while time.time() - start < timeout:
@@ -216,7 +292,7 @@ def wait_receipt(client, txid: str, timeout: int = 180):
     return None
 
 
-def sign_and_send(client, tx, pk):
+def sign_and_send(client, tx, pk) -> str:
     signed = client.trx.sign(tx, pk.raw_key)
     res = client.trx.broadcast(signed)
     if not res or not res.get("result"):
@@ -235,23 +311,22 @@ def main():
 
     client = Tron(HTTPProvider(endpoint_uri=HOST))
 
-    # باڵانس و energy
     try:
         bal = client.trx.get_balance(owner) / 1_000_000
         res = client.trx.get_account_resource(owner)
     except Exception as e:
         err(f"نەتوانرا زانیاری ئەکاونت بهێنرێت: {e}")
         return
+
     energy = (res.get("EnergyLimit", 0) or 0) - (res.get("EnergyUsed", 0) or 0)
     line(f"باڵانس: {C['b']}{bal:,.2f} TRX{C['x']}")
-    line(f"Energy بەردەست: {C['b']}{energy:,}{C['x']}")
+    line(f"Energy: {C['b']}{energy:,}{C['x']}")
 
     if energy < 900_000:
-        warn("Energy کەمە. لە TronLink بڕۆ بۆ Stake ▸ Energy و نزیکەی ١٥٠ TRX stake بکە.")
-        warn("هەروەها بۆ Bandwidth نزیکەی ٤٠ TRX stake بکە، ئەگەناکۆ دیپلۆی شکست دەهێنێت.")
-
+        warn("Energy کەمە — لە TronLink بۆ Stake ▸ Energy نزیکەی ١٥٠ TRX stake بکە.")
+        warn("بۆ Bandwidthیش نزیکەی ٤٠ TRX، ئەگەناکۆ دیپلۆی شکست دەهێنێت.")
     if bal < 1:
-        warn("باڵانس زۆر کەمە. لە https://nileex.io پڕی بکەوە.")
+        warn("باڵانس کەمە — لە https://nileex.io پڕی بکەوە.")
 
     print()
     recipient = ask_address()
@@ -261,36 +336,22 @@ def main():
     print()
     line(f"وەرگر: {C['b']}{recipient}{C['x']}")
     line(f"بڕ: {C['b']}{amount:,.6f} USDT{C['x']}")
-    line(f"شبکە: Nile Testnet")
+    line("شبکە: Nile Testnet")
     print()
 
     if not confirm("دەست بکە بە دیپلۆیکردن؟"):
         print("  پاشگەزبوویتەوە.")
         return
 
-    # کۆمپایل
     print()
-    if "0.8.17" not in [str(v) for v in solcx.get_installed_solc_versions()]:
-        line("دابەزاندنی کۆمپایلەر solc 0.8.17 ...")
-        solcx.install_solc("0.8.17")
     line("کۆمپایلکردن ...")
     try:
-        out = solcx.compile_source(
-            CONTRACT_SOURCE,
-            output_values=["abi", "bin"],
-            solc_version="0.8.17",
-            evm_version="istanbul",
-            optimize=True,
-        )
+        abi, bytecode = compile_contract()
     except Exception as e:
         err(f"کۆمپایل شکست هێنا: {e}")
         return
+    ok(f"کۆمپایل تەواو ({len(bytecode) // 2:,} بایت)")
 
-    key = next(k for k in out if k.endswith(":FlashUSDT"))
-    abi, bytecode = out[key]["abi"], out[key]["bin"]
-    ok(f"کۆمپایل تەواو بوو ({len(bytecode) // 2:,} بایت)")
-
-    # دیپلۆی
     from tronpy.contract import Contract
 
     line("دیپلۆیکردن ...")
@@ -317,20 +378,17 @@ def main():
     token = to_base58check_address(info["contract_address"])
     print()
     ok("کۆنتڕاکت دیپلۆی کرا")
-    print(f"{C['g']}      {C['b']}{token}{C['x']}")
-    print()
+    print(f"{C['g']}      {C['b']}{token}{C['x']}\n")
 
-    # mint
-    token_contract = client.get_contract(token)
+    tc = client.get_contract(token)
 
-    def do_mint(to: str, raw: int):
+    def do_mint(to: str, raw: int) -> bool:
         try:
-            tx = token_contract.functions.mint(to, raw, fee_limit=FEE_MINT)
+            tx = tc.functions.mint(to, raw, fee_limit=FEE_MINT)
         except TypeError:
-            tx = token_contract.functions.mint(to, raw)
-        tid = sign_and_send(client, tx, pk)
-        r = wait_receipt(client, tid)
-        return r and r.get("receipt", {}).get("result") == "SUCCESS"
+            tx = tc.functions.mint(to, raw)
+        r = wait_receipt(client, sign_and_send(client, tx, pk))
+        return bool(r) and r.get("receipt", {}).get("result") == "SUCCESS"
 
     line(f"mintکردنی {amount:,.6f} USDT ...")
     if do_mint(recipient, raw_amount):
@@ -338,8 +396,7 @@ def main():
     else:
         err("mint شکست هێنا (لەوانەیە energy کەم بێت)")
 
-    # دووبارە
-    while confirm("mintکردنی بڕێکی تر بۆ هەمان ئەدرێس؟"):
+    while confirm("mintکردنی بڕێکی تر؟"):
         more = ask_amount()
         if do_mint(recipient, int(more * (10 ** DECIMALS))):
             ok(f"{more:,.6f} USDT زیادکرا")
@@ -348,7 +405,7 @@ def main():
     print(f"{C['d']}  ─────────────────────────────────────────{C['x']}")
     line(f"Token: {C['b']}{token}{C['x']}")
     line(f"Tronscan: https://nile.tronscan.org/#/token20/{token}")
-    line("لە جزدانەکەت: Add Token ▸ Custom Token ▸ ئەم ئەدرێسە دابنێ")
+    line("لە جزدان: Add Token ▸ Custom Token ▸ ئەم ئەدرێسە")
     print()
 
 
