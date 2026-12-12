@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 VOLA — Flash USDT deployer  ·  TRON Nile Testnet
+تەواو بە خۆیی: کۆمپایل، دروستکردنی ترانزاکشن، واژوو و بڵاوکردنەوە.
 """
 
 import os
@@ -11,16 +12,18 @@ import stat
 import time
 import shutil
 import getpass
+import hashlib
 import platform
 import subprocess
 import urllib.request
+import urllib.error
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
 
 try:
-    from tronpy import Tron
-    from tronpy.keys import PrivateKey, is_base58check_address, to_base58check_address
-    from tronpy.providers import HTTPProvider
+    from ecdsa import SigningKey, VerifyingKey, SECP256k1
+    from ecdsa.util import sigencode_string, sigdecode_string
+    from Crypto.Hash import keccak
 except ImportError as e:
     print("\n  پێویستە:  pip install -r requirements.txt")
     print(f"  ({e})\n")
@@ -44,13 +47,13 @@ LOGO = r"""
    ╚═══╝   ╚═════╝ ╚══════╝╚═╝  ╚═╝
 """
 
-HOST = "https://nile.trongrid.io"
+API = "https://nile.trongrid.io"
 DECIMALS = 6
 FEE_DEPLOY = 1_500_000_000
 FEE_MINT = 300_000_000
-
 SOLC_VERSION = "0.8.17"
 SOLC_CACHE = Path.home() / ".vola"
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 CONTRACT_SOURCE = r"""
 // SPDX-License-Identifier: MIT
@@ -165,21 +168,147 @@ def warn(m): print(f"{C['y']}  !{C['x']} {m}")
 def err(m):  print(f"{C['r']}  ✗{C['x']} {m}")
 
 
+# ─────────────────────────── base58 ───────────────────────────
+def b58encode(raw: bytes) -> str:
+    n = int.from_bytes(raw, "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = B58[r] + out
+    return "1" * (len(raw) - len(raw.lstrip(b"\x00"))) + out
+
+
+def b58decode(s: str) -> bytes:
+    n = 0
+    for ch in s:
+        n = n * 58 + B58.index(ch)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\x00" * (len(s) - len(s.lstrip("1"))) + raw
+
+
+def b58check_encode(payload: bytes) -> str:
+    chk = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    return b58encode(payload + chk)
+
+
+def b58check_decode(s: str) -> bytes:
+    raw = b58decode(s)
+    payload, chk = raw[:-4], raw[-4:]
+    if hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4] != chk:
+        raise ValueError("checksum نادروست")
+    return payload
+
+
+def is_address(s: str) -> bool:
+    try:
+        p = b58check_decode(s)
+        return len(p) == 21 and p[0] == 0x41
+    except Exception:
+        return False
+
+
+def addr_to_abi32(addr: str) -> str:
+    body = b58check_decode(addr)[1:]
+    return (b"\x00" * 12 + body).hex()
+
+
+# ─────────────────────────── HTTP ───────────────────────────
+def rpc(path: str, payload: dict) -> dict:
+    req = urllib.request.Request(
+        API + path,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            return json.loads(body)
+        except Exception:
+            return {"Error": f"HTTP {e.code}: {body[:200]}"}
+
+
+def decode_err(res: dict) -> str:
+    msg = res.get("message", "")
+    if isinstance(msg, str) and msg:
+        try:
+            return bytes.fromhex(msg).decode(errors="replace")
+        except ValueError:
+            return msg
+    return res.get("Error") or res.get("code") or json.dumps(res)[:200]
+
+
+# ─────────────────────────── کلیل ───────────────────────────
+def derive(priv_hex: str):
+    sk = SigningKey.from_string(bytes.fromhex(priv_hex), curve=SECP256k1)
+    vk = sk.get_verifying_key()
+    k = keccak.new(digest_bits=256)
+    k.update(vk.to_string())
+    addr = b58check_encode(b"\x41" + k.digest()[-20:])
+    return sk, vk, addr
+
+
+def sign_tx(sk, vk, tx: dict) -> dict:
+    if "raw_data_hex" not in tx:
+        raise RuntimeError(f"ترانزاکشن بێ raw_data_hex: {decode_err(tx)}")
+
+    digest = hashlib.sha256(bytes.fromhex(tx["raw_data_hex"])).digest()
+    sig = sk.sign_digest_deterministic(digest, hashfunc=hashlib.sha256,
+                                       sigencode=sigencode_string)
+    r, s = sig[:32], int.from_bytes(sig[32:], "big")
+
+    recid = 0
+    for i, cand in enumerate(VerifyingKey.from_public_key_recovery_with_digest(
+            digest, sig, SECP256k1, hashfunc=hashlib.sha256,
+            sigdecode=sigdecode_string)):
+        if cand.to_string() == vk.to_string():
+            recid = i
+            break
+
+    n = SECP256k1.order
+    if s > n // 2:                      # low-s normalization
+        s = n - s
+        recid ^= 1
+
+    out = dict(tx)
+    out["signature"] = [(r + s.to_bytes(32, "big") + bytes([27 + recid])).hex()]
+    return out
+
+
+def send(sk, vk, tx: dict) -> str:
+    signed = sign_tx(sk, vk, tx)
+    res = rpc("/wallet/broadcasttransaction", signed)
+    if not res.get("result"):
+        raise RuntimeError(decode_err(res))
+    return signed["txID"]
+
+
+def wait_receipt(txid: str, timeout: int = 180):
+    start = time.time()
+    while time.time() - start < timeout:
+        info = rpc("/wallet/gettransactioninfobyid", {"value": txid})
+        if info.get("id"):
+            return info
+        time.sleep(3)
+    return None
+
+
 # ─────────────────────────── کۆمپایلەر ───────────────────────────
 def platform_key() -> str:
-    sysname = platform.system().lower()
-    mach = platform.machine().lower()
-    if sysname == "windows":
+    s, m = platform.system().lower(), platform.machine().lower()
+    if s == "windows":
         return "windows-amd64"
-    if sysname == "darwin":
-        return "macos-aarch64" if mach in ("arm64", "aarch64") else "macos-amd64"
-    if sysname == "linux":
-        return "linux-aarch64" if mach in ("arm64", "aarch64") else "linux-amd64"
-    raise RuntimeError(f"سیستمی پشتگیری نەکراو: {sysname}")
+    if s == "darwin":
+        return "macos-aarch64" if m in ("arm64", "aarch64") else "macos-amd64"
+    if s == "linux":
+        return "linux-aarch64" if m in ("arm64", "aarch64") else "linux-amd64"
+    raise RuntimeError(f"سیستمی پشتگیری نەکراو: {s}")
 
 
 def ensure_solc() -> str:
-    """سولک لە PATH، ئەگەناکۆ دابەزاندنی فایلی فەرمی و کاشکردنی."""
     found = shutil.which("solc")
     if found:
         try:
@@ -190,7 +319,7 @@ def ensure_solc() -> str:
         except Exception:
             pass
 
-    exe = SOLC_CACHE / ("solc-" + SOLC_VERSION + ".exe" if os.name == "nt" else "solc-" + SOLC_VERSION)
+    exe = SOLC_CACHE / ("solc-" + SOLC_VERSION + (".exe" if os.name == "nt" else ""))
     if exe.exists() and exe.stat().st_size > 1_000_000:
         return str(exe)
 
@@ -198,15 +327,16 @@ def ensure_solc() -> str:
     plat = platform_key()
     line(f"دابەزاندنی solc {SOLC_VERSION} ({plat}) ...")
 
-    with urllib.request.urlopen(f"https://binaries.soliditylang.org/{plat}/list.json", timeout=60) as r:
-        listing = json.load(r)
-    entry = listing.get("releases", {}).get(SOLC_VERSION)
+    with urllib.request.urlopen(
+            f"https://binaries.soliditylang.org/{plat}/list.json", timeout=60) as r:
+        entry = json.load(r).get("releases", {}).get(SOLC_VERSION)
     if not entry:
         raise RuntimeError(f"solc {SOLC_VERSION} بۆ {plat} بەردەست نییە")
 
-    url = f"https://binaries.soliditylang.org/{plat}/{entry}"
     tmp = exe.parent / (exe.name + ".part")
-    with urllib.request.urlopen(url, timeout=180) as r, open(tmp, "wb") as f:
+    with urllib.request.urlopen(
+            f"https://binaries.soliditylang.org/{plat}/{entry}", timeout=180) as r, \
+            open(tmp, "wb") as f:
         shutil.copyfileobj(r, f)
     tmp.replace(exe)
     if os.name != "nt":
@@ -226,12 +356,12 @@ def compile_contract():
             "outputSelection": {"*": {"*": ["abi", "evm.bytecode.object"]}},
         },
     })
-    proc = subprocess.run([exe, "--standard-json"], input=payload,
-                          capture_output=True, text=True, encoding="utf-8")
-    if not proc.stdout.strip():
-        raise RuntimeError(proc.stderr.strip()[:600] or "solc هیچ دەرچوونێکی نەدا")
-    out = json.loads(proc.stdout)
+    p = subprocess.run([exe, "--standard-json"], input=payload,
+                       capture_output=True, text=True, encoding="utf-8")
+    if not p.stdout.strip():
+        raise RuntimeError(p.stderr.strip()[:600] or "solc هیچ دەرچوونێکی نەدا")
 
+    out = json.loads(p.stdout)
     errs = [e for e in out.get("errors", []) if e.get("severity") == "error"]
     if errs:
         raise RuntimeError(errs[0].get("formattedMessage", "هەڵەی کۆمپایل").strip())
@@ -257,7 +387,7 @@ def ask_private_key() -> str:
 def ask_address() -> str:
     while True:
         a = input(f"{C['c']}  ▸ ئەدرێسی وەرگر (T...): {C['x']}").strip()
-        if is_base58check_address(a) and a.startswith("T"):
+        if is_address(a):
             return a
         err("ئەدرێس نادروستە.")
 
@@ -278,50 +408,20 @@ def confirm(q: str) -> bool:
     return input(f"{C['y']}  ? {q} [y/N]: {C['x']}").strip().lower() in ("y", "yes", "بەڵێ")
 
 
-# ─────────────────────────── زنجیرە ───────────────────────────
-def wait_receipt(client, txid: str, timeout: int = 180):
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            info = client.trx.get_transaction_info(txid)
-        except Exception:
-            info = None
-        if info and info.get("id"):
-            return info
-        time.sleep(3)
-    return None
-
-
-def sign_and_send(client, tx, pk) -> str:
-    signed = client.trx.sign(tx, pk.raw_key)
-    res = client.trx.broadcast(signed)
-    if not res or not res.get("result"):
-        raise RuntimeError(f"بڵاوکردنەوە شکست هێنا: {res}")
-    return signed["txID"]
-
-
 # ─────────────────────────── سەرەکی ───────────────────────────
 def main():
     banner()
 
-    pk_hex = ask_private_key()
-    pk = PrivateKey(bytes.fromhex(pk_hex))
-    owner = pk.public_key.to_base58check_address()
+    sk, vk, owner = derive(ask_private_key())
     ok(f"ئەدرێسی خۆت: {C['b']}{owner}{C['x']}")
 
-    client = Tron(HTTPProvider(endpoint_uri=HOST))
-
-    try:
-        bal = client.trx.get_balance(owner) / 1_000_000
-        res = client.trx.get_account_resource(owner)
-    except Exception as e:
-        err(f"نەتوانرا زانیاری ئەکاونت بهێنرێت: {e}")
-        return
-
+    acc = rpc("/wallet/getaccount", {"address": owner, "visible": True})
+    res = rpc("/wallet/getaccountresource", {"address": owner, "visible": True})
+    bal = acc.get("balance", 0) / 1_000_000
     energy = (res.get("EnergyLimit", 0) or 0) - (res.get("EnergyUsed", 0) or 0)
+
     line(f"باڵانس: {C['b']}{bal:,.2f} TRX{C['x']}")
     line(f"Energy: {C['b']}{energy:,}{C['x']}")
-
     if energy < 900_000:
         warn("Energy کەمە — لە TronLink بۆ Stake ▸ Energy نزیکەی ١٥٠ TRX stake بکە.")
         warn("بۆ Bandwidthیش نزیکەی ٤٠ TRX، ئەگەناکۆ دیپلۆی شکست دەهێنێت.")
@@ -338,7 +438,6 @@ def main():
     line(f"بڕ: {C['b']}{amount:,.6f} USDT{C['x']}")
     line("شبکە: Nile Testnet")
     print()
-
     if not confirm("دەست بکە بە دیپلۆیکردن؟"):
         print("  پاشگەزبوویتەوە.")
         return
@@ -352,49 +451,77 @@ def main():
         return
     ok(f"کۆمپایل تەواو ({len(bytecode) // 2:,} بایت)")
 
-    from tronpy.contract import Contract
-
+    # دیپلۆی
     line("دیپلۆیکردن ...")
+    body = {
+        "visible": True,
+        "owner_address": owner,
+        "name": "FlashUSDT",
+        "bytecode": bytecode,
+        "parameter": "",
+        "call_value": 0,
+        "consume_user_resource_percent": 100,
+        "origin_energy_limit": 10_000_000,
+        "fee_limit": FEE_DEPLOY,
+    }
+    tx = {}
+    for abi_str in (json.dumps(abi), json.dumps({"entrys": abi})):
+        body["abi"] = abi_str
+        r = rpc("/wallet/createsmartcontract", body)
+        if r.get("txID"):
+            tx = r
+            break
+    if not tx:
+        err(f"دروستکردنی ترانزاکشنی دیپلۆی شکست هێنا: {decode_err(r)}")
+        return
+
     try:
-        contract = Contract(name="FlashUSDT", abi=abi, bytecode=bytecode,
-                            client=client, owner=owner)
-        try:
-            tx = contract.deploy(fee_limit=FEE_DEPLOY, call_value=0)
-        except TypeError:
-            tx = contract.deploy()
-        txid = sign_and_send(client, tx, pk)
+        txid = send(sk, vk, tx)
     except Exception as e:
         err(f"دیپلۆی شکست هێنا: {e}")
         return
 
     line(f"tx: {txid}")
-    info = wait_receipt(client, txid)
+    info = wait_receipt(txid)
     if not info or info.get("receipt", {}).get("result") != "SUCCESS":
         err("دیپلۆی سەرکەوتوو نەبوو.")
         if info:
             err(f"ئەنجام: {info.get('receipt', {}).get('result')}")
         return
 
-    token = to_base58check_address(info["contract_address"])
+    token = b58check_encode(bytes.fromhex(info["contract_address"]))
     print()
     ok("کۆنتڕاکت دیپلۆی کرا")
     print(f"{C['g']}      {C['b']}{token}{C['x']}\n")
 
-    tc = client.get_contract(token)
-
     def do_mint(to: str, raw: int) -> bool:
+        b = {
+            "visible": True,
+            "owner_address": owner,
+            "contract_address": token,
+            "function_selector": "mint(address,uint256)",
+            "parameter": addr_to_abi32(to) + raw.to_bytes(32, "big").hex(),
+            "fee_limit": FEE_MINT,
+            "call_value": 0,
+        }
+        r = rpc("/wallet/triggersmartcontract", b)
+        if not r.get("result", {}).get("result"):
+            err(decode_err(r.get("result", r)))
+            return False
         try:
-            tx = tc.functions.mint(to, raw, fee_limit=FEE_MINT)
-        except TypeError:
-            tx = tc.functions.mint(to, raw)
-        r = wait_receipt(client, sign_and_send(client, tx, pk))
-        return bool(r) and r.get("receipt", {}).get("result") == "SUCCESS"
+            tid = send(sk, vk, r["transaction"])
+        except Exception as e:
+            err(f"بڵاوکردنەوە شکست هێنا: {e}")
+            return False
+        rec = wait_receipt(tid)
+        if rec and rec.get("receipt", {}).get("result") == "SUCCESS":
+            return True
+        err(f"ئەنجام: {(rec or {}).get('receipt', {}).get('result', 'نەزانراو')}")
+        return False
 
     line(f"mintکردنی {amount:,.6f} USDT ...")
     if do_mint(recipient, raw_amount):
         ok("mint سەرکەوتوو بوو")
-    else:
-        err("mint شکست هێنا (لەوانەیە energy کەم بێت)")
 
     while confirm("mintکردنی بڕێکی تر؟"):
         more = ask_amount()
