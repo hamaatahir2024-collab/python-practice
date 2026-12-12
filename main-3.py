@@ -15,12 +15,11 @@ import getpass
 import hashlib
 import platform
 import subprocess
-import urllib.request
-import urllib.error
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
 
 try:
+    import requests
     from ecdsa import SigningKey, VerifyingKey, SECP256k1
     from ecdsa.util import sigencode_string, sigdecode_string
     from Crypto.Hash import keccak
@@ -54,6 +53,9 @@ FEE_MINT = 300_000_000
 SOLC_VERSION = "0.8.17"
 SOLC_CACHE = Path.home() / ".vola"
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+SESSION = requests.Session()
+SESSION.headers["Content-Type"] = "application/json"
 
 CONTRACT_SOURCE = r"""
 // SPDX-License-Identifier: MIT
@@ -208,27 +210,19 @@ def is_address(s: str) -> bool:
 
 
 def addr_to_abi32(addr: str) -> str:
-    body = b58check_decode(addr)[1:]
-    return (b"\x00" * 12 + body).hex()
+    return (b"\x00" * 12 + b58check_decode(addr)[1:]).hex()
 
 
 # ─────────────────────────── HTTP ───────────────────────────
 def rpc(path: str, payload: dict) -> dict:
-    req = urllib.request.Request(
-        API + path,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")
-        try:
-            return json.loads(body)
-        except Exception:
-            return {"Error": f"HTTP {e.code}: {body[:200]}"}
+        r = SESSION.post(API + path, json=payload, timeout=90)
+    except requests.RequestException as e:
+        return {"Error": str(e)}
+    try:
+        return r.json()
+    except ValueError:
+        return {"Error": f"HTTP {r.status_code}: {r.text[:200]}"}
 
 
 def decode_err(res: dict) -> str:
@@ -239,6 +233,22 @@ def decode_err(res: dict) -> str:
         except ValueError:
             return msg
     return res.get("Error") or res.get("code") or json.dumps(res)[:200]
+
+
+def download(url: str, dest: Path) -> None:
+    with SESSION.get(url, stream=True, timeout=180) as r:
+        r.raise_for_status()
+        total = int(r.headers.get("Content-Length", 0))
+        done = 0
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(65536):
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    pct = done * 100 // total
+                    print(f"\r{C['d']}  │{C['x']} {pct:3d}%  {done / 1048576:.1f} MB"
+                          f"{' ' * 8}", end="", flush=True)
+    print()
 
 
 # ─────────────────────────── کلیل ───────────────────────────
@@ -269,7 +279,7 @@ def sign_tx(sk, vk, tx: dict) -> dict:
             break
 
     n = SECP256k1.order
-    if s > n // 2:                      # low-s normalization
+    if s > n // 2:
         s = n - s
         recid ^= 1
 
@@ -327,17 +337,21 @@ def ensure_solc() -> str:
     plat = platform_key()
     line(f"دابەزاندنی solc {SOLC_VERSION} ({plat}) ...")
 
-    with urllib.request.urlopen(
-            f"https://binaries.soliditylang.org/{plat}/list.json", timeout=60) as r:
-        entry = json.load(r).get("releases", {}).get(SOLC_VERSION)
+    try:
+        entry = SESSION.get(
+            f"https://binaries.soliditylang.org/{plat}/list.json", timeout=60
+        ).json().get("releases", {}).get(SOLC_VERSION)
+    except (requests.RequestException, ValueError) as e:
+        raise RuntimeError(f"نەتوانرا لیستی وەشانەکان بهێنرێت: {e}")
+
     if not entry:
         raise RuntimeError(f"solc {SOLC_VERSION} بۆ {plat} بەردەست نییە")
 
     tmp = exe.parent / (exe.name + ".part")
-    with urllib.request.urlopen(
-            f"https://binaries.soliditylang.org/{plat}/{entry}", timeout=180) as r, \
-            open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f)
+    download(f"https://binaries.soliditylang.org/{plat}/{entry}", tmp)
+    if tmp.stat().st_size < 1_000_000:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("فایلی داگرتوو زۆر بچووکە")
     tmp.replace(exe)
     if os.name != "nt":
         exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
@@ -451,7 +465,6 @@ def main():
         return
     ok(f"کۆمپایل تەواو ({len(bytecode) // 2:,} بایت)")
 
-    # دیپلۆی
     line("دیپلۆیکردن ...")
     body = {
         "visible": True,
